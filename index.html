@@ -15,6 +15,45 @@ canvas{display:block;margin:auto;height:100%;width:min(100%,177vh);image-renderi
 <canvas id="c" aria-label="Limit Rush game. Arrows choose an AI character, Space plays, M mutes."></canvas>
 <script>
 const cv=document.getElementById('c'),g=cv.getContext('2d');
+  
+const SUPABASE_URL = 'https://fpgbmuiynmffuxyvpasb.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_uwiziHfvo1ohW8SzKqM9UA_mjhuzBvv';
+
+let playerNickname = localStorage.getItem('kipzappNickname') || '';
+let playerId = localStorage.getItem('kipzappPlayerId');
+
+if (!playerId) {
+  playerId = crypto.randomUUID();
+  localStorage.setItem('kipzappPlayerId', playerId);
+}
+
+async function submitScore(finalScore) {
+  try {
+    const response = await fetch(
+      `${SUPABASE_URL}/functions/v1/submit-score`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'apikey': SUPABASE_KEY
+        },
+        body: JSON.stringify({
+          game_id: 'limit-rush',
+          player_id: playerId,
+          nickname: playerNickname,
+          score: finalScore
+        })
+      }
+    );
+
+    if (!response.ok) {
+      console.error('Leaderboard error:', await response.text());
+    }
+  } catch (error) {
+    console.error('Score submission failed:', error);
+  }
+}
+
 const F={A:'25755',B:'65656',C:'34443',D:'65556',E:'74647',F:'74644',G:'34553',H:'55755',I:'72227',J:'11152',K:'55655',L:'44447',M:'57755',N:'65555',O:'25552',P:'65644',Q:'25563',R:'65655',S:'34216',T:'72222',U:'55557',V:'55552',W:'55775',X:'55255',Y:'55222',Z:'71247',0:'75557',1:'26227',2:'61247',3:'61216',4:'55711',5:'74616',6:'34757',7:'71222',8:'75757',9:'75716',':':'02020','!':'22202','+':'02720','/':'11244'};
 const R=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(Math.round(x),Math.round(y),w,h)};
 function T(s,x,y,c,k=1,sh=true){
@@ -59,7 +98,22 @@ function resize(){
 addEventListener('resize',()=>{resize();if(state==='menu'||state==='ready'){y=H/2;next=Math.min(next,W*.25)}});
 const PX=()=>Math.round(W*.25);
 function reset(){y=H/2;v=0;waves=[];parts=[];pops=[];score=0;tok=0;boost=0;coinStep=0;shake=0;over=0;next=W*.18}
-function play(){reset();state='ready';beep(440,.1,'square',880)}
+
+function play() {
+  if (!playerNickname) {
+    const name = prompt('Choose your leaderboard nickname (max 20 characters):');
+
+    if (!name || !name.trim()) return;
+
+    playerNickname = name.trim().slice(0, 20);
+    localStorage.setItem('kipzappNickname', playerNickname);
+  }
+
+  reset();
+  state = 'ready';
+  beep(440, .1, 'square', 880);
+}
+
 function flap(){if(state=='ready')state='play';if(state=='play'){v=-270;beep(360,.06,'square',680);burst(PX()-6,y+9,['#fff36b','#ff8a3d'],6,40)}}
 function burst(x,y,cols,n,s){for(let i=0;i<n;i++)parts.push({x,y,vx:(Math.random()-.5)*s*2,vy:(Math.random()-.5)*s*2,l:.3+Math.random()*.5,c:cols[i%cols.length],s:1+(Math.random()*3|0)})}
 const say=(s,c)=>pops.push({s,c,y:y-16,l:.8});
@@ -72,6 +126,7 @@ function spawn(){
 function die(){
   state='over';over=0;shake=.5;beep(220,.6,'sawtooth',40);burst(PX(),y,[BOTS[sel][1],'#fff','#ff3d6e'],40,140);
   isNew=score>best;if(isNew){best=score;try{localStorage.setItem('rushBest',best)}catch(e){}}
+  submitScore(score);
 }
 function update(dt){
   const x=PX(),speed=(148+Math.min(score*2.4,66))*(boost>0?1.55:1);
