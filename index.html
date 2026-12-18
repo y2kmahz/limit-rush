@@ -248,7 +248,7 @@ async function die(){
 function update(dt){
   const x=PX(),speed=(148+Math.min(score*2.4,66))*(boost>0?1.55:1);v+=650*dt;y+=v*dt;dist+=speed*dt;next-=speed*dt;
   if(boost>0){boost-=dt;parts.push({x:x-9,y:y+Math.random()*12-6,vx:-160,vy:0,l:.35,c:BOTS[(t*20|0)%6][1],s:3});if(boost<=0)boost=-1.2}else if(boost<0)boost=Math.min(0,boost+dt);
-  if(next<=0){spawn();next=Math.max(88,W*.34)}
+  if(next<=0){spawn();next=Math.max(160,W*.34)}
   for(const w of waves){w.x-=speed*dt;w.off=w.move?Math.sin(t*3.1+w.ph)*18:0;for(const n of w.wins){const l=w.x+n.dx-n.w/2,u=n.y+w.off;if(n.dead||x+6<l||x-6>l+n.w)continue;const d=Math.max(u-(y+6),(y-6)-(u+n.h));if(d<0){if(boost>0){n.dead=true;score++;shake=.15;beep(160,.1,'square',60);burst(x+10,y,['#fff','#ff3d6e','#8f96c8'],14,120)}else if(boost==0){die();return}}else w.near=Math.min(w.near,d)}
     if(w.coin&&Math.abs(w.x-x)<11&&Math.abs(w.top+w.gap/2+w.off-y)<13){w.coin=false;tok++;beep(900+tok*90,.1,'square',1500);burst(w.x,y,['#ffd93d','#fff'],10,70);if(tok==5){tok=0;boost=5;say('UNLIMITED!','#ffd93d');beep(300,.5,'square',1600)}}
     if(!w.done&&w.x<x-20){w.done=true;score++;beep(740,.045,'square',980);if(w.near<6&&boost<=0){score++;say('CLOSE! +1','#7df9ff')}}
