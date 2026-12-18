@@ -31,51 +31,142 @@ canvas{display:block;margin:auto;height:100%;width:min(100%,177vh);image-renderi
 const cv=document.getElementById('c'),g=cv.getContext('2d');
 const SUPABASE_URL = 'https://fpgbmuiynmffuxyvpasb.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_uwiziHfvo1ohW8SzKqM9UA_mjhuzBvv';
-let playerNickname = localStorage.getItem('kipzappNickname') || '';
-let playerId = localStorage.getItem('kipzappPlayerId');
+const GAME_ID = 'limit-rush';
+const GLOBAL_FETCH_TIMEOUT = 4000;   // ms, global record lookup
+const SUBMIT_TIMEOUT = 8000;         // ms, per score-submission attempt
+const SUBMIT_MAX_ATTEMPTS = 3;
+const SUBMIT_RETRY_DELAY = 1500;     // ms, multiplied by the attempt number
+// ==RECORDS_START==
+const store = {
+  get(k){ try{ return localStorage.getItem(k) }catch(e){ return null } },
+  set(k,v){ try{ localStorage.setItem(k,v); return true }catch(e){ return false } },
+  del(k){ try{ localStorage.removeItem(k) }catch(e){} }
+};
+let playerNickname = store.get('kipzappNickname') || '';
+let playerId = store.get('kipzappPlayerId');
 if (!playerId) {
-  playerId = crypto.randomUUID();
-  localStorage.setItem('kipzappPlayerId', playerId);
+  playerId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random()*16|0; return (c==='x' ? r : (r&3|8)).toString(16); });
+  store.set('kipzappPlayerId', playerId);
 }
-async function submitScore(finalScore) {
-  if (!playerNickname) return;
-  try {
-    const response = await fetch(`${SUPABASE_URL}/functions/v1/submit-score`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json','apikey': SUPABASE_KEY},
-      body: JSON.stringify({game_id:'limit-rush',player_id:playerId,nickname:playerNickname,score:finalScore})
-    });
-    if (!response.ok) console.error('Leaderboard error:', await response.text());
-  } catch (error) { console.error('Score submission failed:', error); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Runs fn(signal) and aborts it after `ms` (covers both headers and body).
+async function withTimeout(fn, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fn(ctrl.signal); }
+  finally { clearTimeout(timer); }
 }
+// Personal record: localStorage key `rushBest`.
+function readPersonalBest() {
+  const stored = Number(store.get('rushBest')) || 0;
+  return Math.max(stored, Number(best) || 0);
+}
+function savePersonalBest(s) { best = s; store.set('rushBest', String(s)); }
+// Global record: Supabase, game_id 'limit-rush'. Returns a number, or null on any error/timeout.
 async function getGlobalBestScore() {
   try {
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_kipzapp_leaderboard`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY},
-      body:JSON.stringify({p_game_id:'limit-rush'})
-    });
-    if (!response.ok) throw new Error('Leaderboard fetch failed');
-    const scores = await response.json();
-    return scores.length ? Math.max(...scores.map(item=>Number(item.best_score)||0)) : 0;
-  } catch(error) {
-    console.error('Global record check failed:',error);
+    const rows = await withTimeout(async signal => {
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_kipzapp_leaderboard`, {
+        method: 'POST',
+        headers: {'Content-Type':'application/json','apikey':SUPABASE_KEY},
+        body: JSON.stringify({p_game_id: GAME_ID}),
+        signal
+      });
+      if (!response.ok) throw new Error('Leaderboard fetch failed: HTTP ' + response.status);
+      return response.json();
+    }, GLOBAL_FETCH_TIMEOUT);
+    if (!Array.isArray(rows)) throw new Error('Unexpected leaderboard response');
+    return rows.reduce((m, it) => Math.max(m, Number(it && (it.best_score ?? it.score)) || 0), 0);
+  } catch (error) {
+    console.error('Global record check failed:', error);
     return null;
   }
 }
-let pendingScore = null;
-document.getElementById('name-box').addEventListener('submit',function(e){
+// Score submission: each run id is sent at most once (while sending or after success).
+const submitState = new Map(); // runId -> 'sending' | 'done' | 'failed'
+function readPending() { try { return JSON.parse(store.get('rushPendingScore')) || null } catch(e){ return null } }
+function savePending(s) { const p = readPending(); store.set('rushPendingScore', JSON.stringify({score: Math.max(s, p && p.score || 0)})); }
+async function submitScore(finalScore, runId) {
+  if (!playerNickname || !(finalScore > 0)) return false;
+  const st = submitState.get(runId);
+  if (st === 'sending' || st === 'done') return st === 'done';
+  submitState.set(runId, 'sending');
+  for (let attempt = 1; attempt <= SUBMIT_MAX_ATTEMPTS; attempt++) {
+    let retryable = true;
+    try {
+      const res = await withTimeout(async signal => {
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/submit-score`, {
+          method: 'POST',
+          headers: {'Content-Type':'application/json','apikey':SUPABASE_KEY},
+          body: JSON.stringify({game_id:GAME_ID, player_id:playerId, nickname:playerNickname, score:finalScore}),
+          signal
+        });
+        return {ok: response.ok, status: response.status, text: response.ok ? '' : await response.text()};
+      }, SUBMIT_TIMEOUT);
+      if (res.ok) {
+        submitState.set(runId, 'done');
+        const p = readPending(); if (p && p.score <= finalScore) store.del('rushPendingScore');
+        return true;
+      }
+      console.error('Leaderboard error (attempt ' + attempt + '):', res.status, res.text);
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) retryable = false;
+    } catch (error) {
+      console.error('Score submission failed (attempt ' + attempt + '):', error);
+    }
+    if (!retryable || attempt === SUBMIT_MAX_ATTEMPTS) break;
+    await sleep(SUBMIT_RETRY_DELAY * attempt);
+  }
+  submitState.set(runId, 'failed');
+  savePending(finalScore);   // kept so it can be retried later (online event / next run / next load)
+  return false;
+}
+// Retry a previously failed submission (never the same one while it is still sending).
+async function retryPendingScore() {
+  const p = readPending();
+  if (!p || !playerNickname || !(p.score > 0)) return false;
+  if (submitState.get('pending') === 'sending') return false;
+  submitState.delete('pending');
+  return submitScore(p.score, 'pending');
+}
+let pendingSubmission = null; // {score, runId} waiting for a nickname
+const nameScreen = () => document.getElementById('name-screen');
+document.getElementById('name-box').addEventListener('submit', function(e){
   e.preventDefault();
-  const input=document.getElementById('nickname-input');
-  const name=input.value.trim().slice(0,20);
-  if(!name||pendingScore===null)return;
-  playerNickname=name;
-  try{localStorage.setItem('kipzappNickname',playerNickname)}catch(e){}
-  document.getElementById('name-screen').style.display='none';
-  const scoreToSubmit=pendingScore;
-  pendingScore=null;
-  submitScore(scoreToSubmit);
+  const input = document.getElementById('nickname-input');
+  const name = input.value.trim().slice(0,20);
+  if (!name || !pendingSubmission) return;
+  playerNickname = name;
+  store.set('kipzappNickname', playerNickname);
+  nameScreen().style.display = 'none';
+  const {score: s, runId} = pendingSubmission;
+  pendingSubmission = null;
+  submitScore(s, runId);
 });
+// Called once per game over. Decides whether it is a record and submits / asks for a name.
+async function handleRecord(finalScore, runId, isStale) {
+  const personalRecord = finalScore > readPersonalBest();
+  let record = personalRecord, why = 'personal';
+  if (personalRecord) {
+    savePersonalBest(finalScore);      // saved immediately; never waits on the network
+    isNew = true;
+  } else {
+    const globalBest = await getGlobalBestScore();   // null on error/timeout -> not a record
+    if (globalBest !== null && finalScore > globalBest) { record = true; why = 'global'; isNew = !isStale(); }
+  }
+  if (!record) return {record:false};
+  if (playerNickname) { submitScore(finalScore, runId); return {record:true, why, action:'auto-submit'}; }
+  if (isStale()) { console.warn('Record not submitted: a new run started before a nickname was entered.'); return {record:true, why, action:'skipped'}; }
+  pendingSubmission = {score: finalScore, runId};
+  const input = document.getElementById('nickname-input');
+  input.value = '';
+  nameScreen().style.display = 'flex';
+  setTimeout(() => input.focus(), 0);
+  return {record:true, why, action:'ask-name'};
+}
+// ==RECORDS_END==
+addEventListener('online', () => { retryPendingScore(); });
+setTimeout(() => { retryPendingScore(); }, 3000);
 const F={A:'25755',B:'65656',C:'34443',D:'65556',E:'74647',F:'74644',G:'34553',H:'55755',I:'72227',J:'11152',K:'55655',L:'44447',M:'57755',N:'65555',O:'25552',P:'65644',Q:'25563',R:'65655',S:'34216',T:'72222',U:'55557',V:'55552',W:'55775',X:'55255',Y:'55222',Z:'71247',0:'75557',1:'26227',2:'61247',3:'61216',4:'55711',5:'74616',6:'34757',7:'71222',8:'75757',9:'75716',':':'02020','!':'22202','+':'02720','/':'11244'};
 const R=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(Math.round(x),Math.round(y),w,h)};
 function T(s,x,y,c,k=1,sh=true){
@@ -87,7 +178,7 @@ const fit=(s,max)=>Math.max(1,Math.min(max,Math.floor((W-8)/(s.length*4))));
 // All six brand SVGs are embedded directly in this HTML; no network requests are needed.
 const BRAND_SVGS = [
   'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzIwIiBoZWlnaHQ9IjMyMCIgdmlld0JveD0nMCAwIDMyMCAzMjAnIHhtbG5zPSdodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2Zyc+CjxwYXRoIGZpbGw9IiNmZmZmZmYiIGQ9J20yOTcuMDYgMTMwLjk3YzcuMjYtMjEuNzkgNC43Ni00NS42Ni02Ljg1LTY1LjQ4LTE3LjQ2LTMwLjQtNTIuNTYtNDYuMDQtODYuODQtMzguNjgtMTUuMjUtMTcuMTgtMzcuMTYtMjYuOTUtNjAuMTMtMjYuODEtMzUuMDQtLjA4LTY2LjEzIDIyLjQ4LTc2LjkxIDU1LjgyLTIyLjUxIDQuNjEtNDEuOTQgMTguNy01My4zMSAzOC42Ny0xNy41OSAzMC4zMi0xMy41OCA2OC41NCA5LjkyIDk0LjU0LTcuMjYgMjEuNzktNC43NiA0NS42NiA2Ljg1IDY1LjQ4IDE3LjQ2IDMwLjQgNTIuNTYgNDYuMDQgODYuODQgMzguNjggMTUuMjQgMTcuMTggMzcuMTYgMjYuOTUgNjAuMTMgMjYuOCAzNS4wNi4wOSA2Ni4xNi0yMi40OSA3Ni45NC01NS44NiAyMi41MS00LjYxIDQxLjk0LTE4LjcgNTMuMzEtMzguNjcgMTcuNTctMzAuMzIgMTMuNTUtNjguNTEtOS45NC05NC41MXptLTEyMC4yOCAxNjguMTFjLTE0LjAzLjAyLTI3LjYyLTQuODktMzguMzktMTMuODguNDktLjI2IDEuMzQtLjczIDEuODktMS4wN2w2My43Mi0zNi44YzMuMjYtMS44NSA1LjI2LTUuMzIgNS4yNC05LjA3di04OS44M2wyNi45MyAxNS41NWMuMjkuMTQuNDguNDIuNTIuNzR2NzQuMzljLS4wNCAzMy4wOC0yNi44MyA1OS45LTU5LjkxIDU5Ljk3em0tMTI4Ljg0LTU1LjAzYy03LjAzLTEyLjE0LTkuNTYtMjYuMzctNy4xNS00MC4xOC40Ny4yOCAxLjMuNzkgMS44OSAxLjEzbDYzLjcyIDM2LjhjMy4yMyAxLjg5IDcuMjMgMS44OSAxMC40NyAwbDc3Ljc5LTQ0LjkydjMxLjFjLjAyLjMyLS4xMy42My0uMzguODNsLTY0LjQxIDM3LjE5Yy0yOC42OSAxNi41Mi02NS4zMyA2LjctODEuOTItMjEuOTV6bS0xNi43Ny0xMzkuMDljNy0xMi4xNiAxOC4wNS0yMS40NiAzMS4yMS0yNi4yOSAwIC41NS0uMDMgMS41Mi0uMDMgMi4ydjczLjYxYy0uMDIgMy43NCAxLjk4IDcuMjEgNS4yMyA5LjA2bDc3Ljc5IDQ0LjkxLTI2LjkzIDE1LjU1Yy0uMjcuMTgtLjYxLjIxLS45MS4wOGwtNjQuNDItMzcuMjJjLTI4LjYzLTE2LjU4LTM4LjQ1LTUzLjIxLTIxLjk1LTgxLjg5em0yMjEuMjYgNTEuNDktNzcuNzktNDQuOTIgMjYuOTMtMTUuNTRjLjI3LS4xOC42MS0uMjEuOTEtLjA4bDY0LjQyIDM3LjE5YzI4LjY4IDE2LjU3IDM4LjUxIDUzLjI2IDIxLjk0IDgxLjk0LTcuMDEgMTIuMTQtMTguMDUgMjEuNDQtMzEuMiAyNi4yOHYtNzUuODFjLjAzLTMuNzQtMS45Ni03LjItNS4yLTkuMDZ6bTI2LjgtNDAuMzRjLS40Ny0uMjktMS4zLS43OS0xLjg5LTEuMTNsLTYzLjcyLTM2LjhjLTMuMjMtMS44OS03LjIzLTEuODktMTAuNDcgMGwtNzcuNzkgNDQuOTJ2LTMxLjFjLS4wMi0uMzIuMTMtLjYzLjM4LS44M2w2NC40MS0zNy4xNmMyOC42OS0xNi41NSA2NS4zNy02LjcgODEuOTEgMjIgNi45OSAxMi4xMiA5LjUyIDI2LjMxIDcuMTUgNDAuMXptLTE2OC41MSA1NS40My0yNi45NC0xNS41NWMtLjI5LS4xNC0uNDgtLjQyLS41Mi0uNzR2LTc0LjM5Yy4wMi0zMy4xMiAyNi44OS01OS45NiA2MC4wMS01OS45NCAxNC4wMSAwIDI3LjU3IDQuOTIgMzguMzQgMTMuODgtLjQ5LjI2LTEuMzMuNzMtMS44OSAxLjA3bC02My43MiAzNi44Yy0zLjI2IDEuODUtNS4yNiA1LjMxLTUuMjQgOS4wNmwtLjA0IDg5Ljc5em0xNC42My0zMS41NCAzNC42NS0yMC4wMSAzNC42NSAyMHY0MC4wMWwtMzQuNjUgMjAtMzQuNjUtMjB6Jy8+Cjwvc3ZnPg==',
-  'data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjk2IDI5OCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB3aWR0aD0iMjk2IiBoZWlnaHQ9IjI5OCIgZmlsbD0ibm9uZSI+PG1hc2sgaWQ9ImEiIHdpZHRoPSIyOTYiIGhlaWdodD0iMjk4IiB4PSIwIiB5PSIwIiBtYXNrVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzdHlsZT0ibWFzay10eXBlOmFscGhhIj48cGF0aCBmaWxsPSIjMzE4NkZGIiBkPSJNMTQxLjIwMSA0Ljg4NmMyLjI4Mi02LjE3IDExLjA0Mi02LjA3MSAxMy4xODQuMTQ4bDUuOTg1IDE3LjM3YTE4NC4wMDQgMTg0LjAwNCAwIDAgMCAxMTEuMjU3IDExMy4wNDlsMTkuMzA0IDYuOTk3YzYuMTQzIDIuMjI3IDYuMTU2IDEwLjkxLjAyIDEzLjE1NWwtMTkuMzUgNy4wODJhMTg0LjAwMSAxODQuMDAxIDAgMCAwLTEwOS40OTUgMTA5LjM4NWwtNy41NzMgMjAuNjI5Yy0yLjI0MSA2LjEwNS0xMC44NjkgNi4xMjEtMTMuMTMzLjAyNWwtNy45MDgtMjEuMjk2YTE4NCAxODQgMCAwIDAtMTA5LjAyLTEwOC42NThsLTE5LjY5OC03LjIzOWMtNi4xMDItMi4yNDMtNi4xMTgtMTAuODY3LS4wMjUtMTMuMTMybDIwLjA4My03LjQ2N0ExODMuOTk4IDE4My45OTggMCAwIDAgMTMzLjI5MSAyNi4yOGw3LjkxLTIxLjM5NFoiLz48L21hc2s+PGcgbWFzaz0idXJsKCNhKSI+PGcgZmlsdGVyPSJ1cmwoI2IpIj48ZWxsaXBzZSBjeD0iMTYzIiBjeT0iMTQ5IiBmaWxsPSIjMzY4OUZGIiByeD0iMTk2IiByeT0iMTU5Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNjKSI+PGVsbGlwc2UgY3g9IjMzLjUiIGN5PSIxNDIuNSIgZmlsbD0iI0Y2QzAxMyIgcng9IjY4LjUiIHJ5PSI3Mi41Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNkKSI+PGVsbGlwc2UgY3g9IjE5LjUiIGN5PSIxNDguNSIgZmlsbD0iI0Y2QzAxMyIgcng9IjY4LjUiIHJ5PSI3Mi41Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNlKSI+PHBhdGggZmlsbD0iI0ZBNDM0MCIgZD0iTTE5NCAxMC41QzE3MiA4Mi41IDY1LjUgMTM0LjMzMyAyMi41IDEzNUwxNDQtNjZsNTAgNzYuNVoiLz48L2c+PGcgZmlsdGVyPSJ1cmwoI2YpIj48cGF0aCBmaWxsPSIjRkE0MzQwIiBkPSJNMTkwLjUtMTIuNUMxNjguNSA1OS41IDYyIDExMS4zMzMgMTkgMTEyTDE0MC41LTg5bDUwIDc2LjVaIi8+PC9nPjxnIGZpbHRlcj0idXJsKCNnKSI+PHBhdGggZmlsbD0iIzE0QkI2OSIgZD0iTTE5NC41IDI3OS41QzE3Mi41IDIwNy41IDY2IDE1NS42NjcgMjMgMTU1bDEyMS41IDIwMSA1MC03Ni41WiIvPjwvZz48ZyBmaWx0ZXI9InVybCgjaCkiPjxwYXRoIGZpbGw9IiMxNEJCNjkiIGQ9Ik0xOTYuNSAzMjAuNUMxNzQuNSAyNDguNSA2OCAxOTYuNjY3IDI1IDE5NmwxMjEuNSAyMDEgNTAtNzYuNVoiLz48L2c+PC9nPjxkZWZzPjxmaWx0ZXIgaWQ9ImIiIHdpZHRoPSI0NjQiIGhlaWdodD0iMzkwIiB4PSItNjkiIHk9Ii00NiIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW4iPVNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIxOCIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImMiIHdpZHRoPSIyNjUiIGhlaWdodD0iMjczIiB4PSItOTkiIHk9IjYiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImQiIHdpZHRoPSIyNjUiIGhlaWdodD0iMjczIiB4PSItMTEzIiB5PSIxMiIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb2RmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImUiIHdpZHRoPSIyOTkuNSIgaGVpZ2h0PSIzMjkiIHg9Ii00MS41IiB5PSItMTMwIiBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiLz48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzY5XzE3OTk4IiBzdGREZXZpYXRpb249IjMyIi8+PC9maWx0ZXI+PGZpbHRlciBpZD0iZiIgd2lkdGg9IjI5OS41IiBoZWlnaHQ9IjMyOSIgeD0iLTQ1IiB5PSItMTUzIiBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImciIHdpZHRoPSIyOTkuNSIgaGVpZ2h0PSIzMjkiIHg9Ii00MSIgeT0iOTEiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImgiIHdpZHRoPSIyOTkuNSIgaGVpZ2h0PSIzMjkiIHg9Ii0zOSIgeT0iMTMyIiBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiLz48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzY5XzE3OTk4IiBzdGREZXZpYXRpb249IjMyIi8+PC9maWx0ZXI+PC9kZWZzPjwvc3ZnPg==',
+  'data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjk2IDI5OCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB3aWR0aD0iMjk2IiBoZWlnaHQ9IjI5OCIgZmlsbD0ibm9uZSI+PG1hc2sgaWQ9ImEiIHdpZHRoPSIyOTYiIGhlaWdodD0iMjk4IiB4PSIwIiB5PSIwIiBtYXNrVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzdHlsZT0ibWFzay10eXBlOmFscGhhIj48cGF0aCBmaWxsPSIjMzE4NkZGIiBkPSJNMTQxLjIwMSA0Ljg4NmMyLjI4Mi02LjE3IDExLjA0Mi02LjA3MSAxMy4xODQuMTQ4bDUuOTg1IDE3LjM3YTE4NC4wMDQgMTg0LjAwNCAwIDAgMCAxMTEuMjU3IDExMy4wNDlsMTkuMzA0IDYuOTk3YzYuMTQzIDIuMjI3IDYuMTU2IDEwLjkxLjAyIDEzLjE1NWwtMTkuMzUgNy4wODJhMTg0LjAwMSAxODQuMDAxIDAgMCAwLTEwOS40OTUgMTA5LjM4NWwtNy41NzMgMjAuNjI5Yy0yLjI0MSA2LjEwNS0xMC44NjkgNi4xMjEtMTMuMTMzLjAyNWwtNy45MDgtMjEuMjk2YTE4NCAxODQgMCAwIDAtMTA5LjAyLTEwOC42NThsLTE5LjY5OC03LjIzOWMtNi4xMDItMi4yNDMtNi4xMTgtMTAuODY3LS4wMjUtMTMuMTMybDIwLjA4My03LjQ2N0ExODMuOTk4IDE4My45OTggMCAwIDAgMTMzLjI5MSAyNi4yOGw3LjkxLTIxLjM5NFoiLz48L21hc2s+PGcgbWFzaz0idXJsKCNhKSI+PGcgZmlsdGVyPSJ1cmwoI2IpIj48ZWxsaXBzZSBjeD0iMTYzIiBjeT0iMTQ5IiBmaWxsPSIjMzY4OUZGIiByeD0iMTk2IiByeT0iMTU5Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNjKSI+PGVsbGlwc2UgY3g9IjMzLjUiIGN5PSIxNDIuNSIgZmlsbD0iI0Y2QzAxMyIgcng9IjY4LjUiIHJ5PSI3Mi41Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNkKSI+PGVsbGlwc2UgY3g9IjE5LjUiIGN5PSIxNDguNSIgZmlsbD0iI0Y2QzAxMyIgcng9IjY4LjUiIHJ5PSI3Mi41Ii8+PC9nPjxnIGZpbHRlcj0idXJsKCNlKSI+PHBhdGggZmlsbD0iI0ZBNDM0MCIgZD0iTTE5NCAxMC41QzE3MiA4Mi41IDY1LjUgMTM0LjMzMyAyMi41IDEzNUwxNDQtNjZsNTAgNzYuNVoiLz48L2c+PGcgZmlsdGVyPSJ1cmwoI2YpIj48cGF0aCBmaWxsPSIjRkE0MzQwIiBkPSJNMTkwLjUtMTIuNUMxNjguNSA1OS41IDYyIDExMS4zMzMgMTkgMTEyTDE0MC41LTg5bDUwIDc2LjVaIi8+PC9nPjxnIGZpbHRlcj0idXJsKCNnKSI+PHBhdGggZmlsbD0iIzE0QkI2OSIgZD0iTTE5NC41IDI3OS41QzE3Mi41IDIwNy41IDY2IDE1NS42NjcgMjMgMTU1bDEyMS41IDIwMSA1MC03Ni41WiIvPjwvZz48ZyBmaWx0ZXI9InVybCgjaCkiPjxwYXRoIGZpbGw9IiMxNEJCNjkiIGQ9Ik0xOTYuNSAzMjAuNUMxNzQuNSAyNDguNSA2OCAxOTYuNjY3IDI1IDE5NmwxMjEuNSAyMDEgNTAtNzYuNVoiLz48L2c+PC9nPjxkZWZzPjxmaWx0ZXIgaWQ9ImIiIHdpZHRoPSI0NjQiIGhlaWdodD0iMzkwIiB4PSItNjkiIHk9Ii00NiIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIxOCIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImMiIHdpZHRoPSIyNjUiIGhlaWdodD0iMjczIiB4PSItOTkiIHk9IjYiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSIvPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfNjlfMTc5OTgiIHN0ZERldmlhdGlvbj0iMzIiLz48L2ZpbHRlcj48ZmlsdGVyIGlkPSJkIiB3aWR0aD0iMjY1IiBoZWlnaHQ9IjI3MyIgeD0iLTExMyIgeT0iMTIiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSIvPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfNjlfMTc5OTgiIHN0ZERldmlhdGlvbj0iMzIiLz48L2ZpbHRlcj48ZmlsdGVyIGlkPSJlIiB3aWR0aD0iMjk5LjUiIGhlaWdodD0iMzI5IiB4PSItNDEuNSIgeT0iLTEzMCIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImYiIHdpZHRoPSIyOTkuNSIgaGVpZ2h0PSIzMjkiIHg9Ii00NSIgeT0iLTE1MyIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9ImciIHdpZHRoPSIyOTkuNSIgaGVpZ2h0PSIzMjkiIHg9Ii00MSIgeT0iOTEiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSIvPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfNjlfMTc5OTgiIHN0ZERldmlhdGlvbj0iMzIiLz48L2ZpbHRlcj48ZmlsdGVyIGlkPSJoIiB3aWR0aD0iMjk5LjUiIGhlaWdodD0iMzI5IiB4PSItMzkiIHk9IjEzMiIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl82OV8xNzk5OCIgc3RkRGV2aWF0aW9uPSIzMiIvPjwvZmlsdGVyPjwvZGVmcz48L3N2Zz4=',
   'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIGZpbGw9IiNEOTc3NTciIHJvbGU9ImltZyIgdmlld0JveD0iMCAwIDI0IDI0IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjx0aXRsZT5DbGF1ZGU8L3RpdGxlPjxwYXRoIGQ9Im00LjcxNDQgMTUuOTU1NSA0LjcxNzQtMi42NDcxLjA3OS0uMjMwNy0uMDc5LS4xMjc1aC0uMjMwN2wtLjc4OTMtLjA0ODYtMi42OTU2LS4wNzI5LTIuMzM3NS0uMDk3MS0yLjI2NDYtLjEyMTQtLjU3MDctLjEyMTUtLjUzNDMtLjcwNDIuMDU0Ni0uMzUyMi40Nzk3LS4zMjE4LjY4Ni4wNjA4IDEuNTE3OS4xMDMyIDIuMjc2Ny4xNTc4IDEuNjUxNC4wOTcyIDIuNDQ2OC4yNTVoLjM4ODZsLjA1NDYtLjE1NzktLjEzMzYtLjA5NzEtLjEwMzItLjA5NzJMNi45NzMgOS44MzU2bC0yLjU1LTEuNjg3OS0xLjMzNTYtLjk3MTQtLjcyMjUtLjQ5MTgtLjM2NDMtLjQ2MTQtLjE1NzgtMS4wMDc4LjY1NTctLjcyMjUuODgwMy4wNjA3LjIyNDYuMDYwNy44OTI1LjY4NiAxLjkwNjQgMS40NzU0IDIuNDg5MyAxLjgzMzYuMzY0My4zMDM1LjE0NTctLjEwMzIuMDE4Mi0uMDcyOC0uMTY0LS4yNzMzLTEuMzUzOS0yLjQ0NjctMS40NDUtMi40ODkzLS42NDM1LTEuMDMyLS4xNy0uNjE5NGMtLjA2MDctLjI1NS0uMTAzMi0uNDY3NC0uMTAzMi0uNzI4NUw2LjI4Ny4xMzM1IDYuNjk5NyAwbC45OTU3LjEzMzYuNDE5LjM2NDIuNjE5MiAxLjQxNDcgMS4wMDE4IDIuMjI4MiAxLjU1NDMgMy4wMjk2LjQ1NTMuODk4NS4yNDI5LjgzMTguMDkxLjI1NWguMTU3OXYtLjE0NTdsLjEyNzUtMS43MDYuMjM2OC0yLjA5NDcuMjMwNy0yLjY5NTcuMDc4OS0uNzU4OS4zNzY0LS45MTA3Ljc0NjgtLjQ5MTguNTgyOC4yNzkzLjQ3OTcuNjg2LS4wNjY4LjQ0MzMtLjI4NTMgMS44NTE3LS41NTg2IDIuOTAyMS0uMzY0MyAxLjk0MjloLjIxMjVsLjI0MjktLjI0MjkuOTgzNS0xLjMwNTMgMS42NTE0LTIuMDY0My43Mjg2LS44MTk2Ljg1LS45MDQ2LjU0NjQtLjQzMTFoMS4wMzIxbC43NTkgMS4xMjkzLS4zNCAxLjE2NTctMS4wNjI1IDEuMzQ3OC0uODgwNCAxLjE0MTQtMS4yNjI4IDEuNy0uNzg5MyAxLjM2LjA3MjkuMTA5My4xODgyLS4wMTgzIDIuODUzNS0uNjA3IDEuNTQyMS0uMjc5NCAxLjgzOTYtLjMxNTcuODMxOC4zODg2LjA5MS4zOTQ2LS4zMjc4LjgwNzUtMS45NjcuNDg1Ny0yLjMwNzIuNDYxNC0zLjQzNjQuODEzNi0uMDQyNS4wMzA0LjA0ODYuMDYwNyAxLjU0ODIuMTQ1Ny42NjE4LjAzNjRoMS42MjFsMy4wMTc1LjIyNDcuNzg5Mi41MjIuNDczNi42Mzc2LS4wNzkuNDg1Ny0xLjIxNDIuNjE5My0xLjYzOTMtLjM4ODYtMy44MjUtLjkxMDctMS4zMTEzLS4zMjc5aC0uMTgyMnYuMTA5M2wxLjA5MjkgMS4wNjg2IDIuMDAzNSAxLjgwOTIgMi41MDc1IDIuMzMxNC4xMjc1LjU3NjgtLjMyMTguNDU1NC0uMzQtLjA0ODYtMi4yMDM5LTEuNjU3NS0uODUtLjc0NjgtMS45MjQ2LTEuNjIxaC0uMTI3NXYuMTdsLjQ0MzIuNjQ5NiAyLjM0MzYgMy41MjE0LjEyMTQgMS4wODA3LS4xNy4zNTIxLS42MDcxLjIxMjUtLjY2NzktLjEyMTQtMS4zNzIxLTEuOTI0NkwxNC4zOCAxNy45NTlsLTEuMTQxNC0xLjk0MjgtLjEzOTcuMDc5LS42NzQgNy4yNTU1LS4zMTU2LjM3MDMtLjcyODYuMjc5My0uNjA3MS0uNDYxNC0uMzIxOC0uNzQ2OC4zMjE4LTEuNDc1My4zODg2LTEuOTI0Ni4zMTU3LTEuNTMuMjg1My0xLjkwMDQuMTctLjYzMTQtLjAxMjEtLjA0MjUtLjEzOTcuMDE4Mi0xLjQzMjggMS45NjcyLTIuMTc5NiAyLjk0NDYtMS43MjQzIDEuODQ1Ni0uNDEyOC4xNjQtLjcxNjQtLjM3MDQuMDY2Ny0uNjYxOC40MDA4LS41ODg5IDIuMzg2LTMuMDM1NyAxLjQzODktMS44ODIuOTI5LTEuMDg2OC0uMDA2Mi0uMTU3OWgtLjA1NDZsLTYuMzM4NSA0LjExNjQtMS4xMjkzLjE0NTctLjQ4NTctLjQ1NTQuMDYwOC0uNzQ2Ny4yMzA3LS4yNDI5IDEuOTA2NC0xLjMxMTRaIi8+PC9zdmc+',
   'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3MiA3MiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjcyIj48cGF0aCBmaWxsPSIjMjBCOENEIiBkPSJNNjcuMTkzMSA1MC43MzEyIEw2MC4yNjEzIDUwLjczMTIgTDYwLjI2MTMgNzEuNzk3MiBMMzcuNzMzMSA1Mi43MzQ2IEwzNy43MzMxIDcxLjUyNjkgTDM0LjI2NjkgNzEuNTI2OSBMMzQuMjY2OSA1Mi45MzcxIEwxMy40NzEyIDcyIEwxMy40NzEyIDUwLjczMTIgTDQuODA2OSA1MC43MzEyIEw0LjgwNjkgMTkuNTM4NCBMMTMuNDcxNSAxOS41Mzg0IEwxMy40NzE1IDAgTDM0LjI2NzUgMTkuMDc3MyBMMzQuMjY3NSAwLjQ3NTggTDM3LjczMzcgMC40NzU4IEwzNy43MzM3IDE4LjYxNjUgTDU4LjUyOTEgMC4wNzQ0IEw1OC41MjkxIDE5LjUzODEgTDY3LjE5MzcgMTkuNTM4MSBaIE01Ni43OTYgNjQuMzI0MiBMNTYuNzk2IDUwLjczMTIgTDQwLjczMSA1MC43MzEyIFogTTE2LjkzNzQgNjQuMTIxNCBMMzEuNTQ0NyA1MC43MzEyIEwxNi45Mzc0IDUwLjczMTIgWiBNOC4yNzI4IDIzLjAwNCBMOC4yNzI4IDQ3LjI2NSBMMzEuODE1NiA0Ny4yNjUgTDEzLjQ3MDkgMjguOTIwOSBMMTMuNDcwOSAyMy4wMDQgWiBNMTYuOTM3NCA3Ljg4MjggTDE2LjkzNzQgMTkuNTM4NCBMMTYuOTM3NyAxOS41Mzg0IEwxNi45Mzc3IDI3LjQ4NDggTDM0LjI2NjYgNDQuODE0IEwzNC4yNjY2IDIzLjc4MDcgWiBNNTUuMDYzMiA3LjgwODQgTDM3LjczMzQgMjMuMjYxMSBMMzcuNzMzNCA0NC44MTQ2IEw1NS4wNjMyIDI3LjQ4NDggWiBNNjMuNzI3OCAyMy4wMDQgTDU4LjUyODggMjMuMDA0IEw1OC41Mjg4IDI4LjkyMDkgTDQwLjE4NDQgNDcuMjY1IEw2My43Mjc4IDQ3LjI2NSBaIi8+PC9zdmc+',
   'data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjZmZmZmZmIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjx0aXRsZT5Hcm9rPC90aXRsZT48cGF0aCBkPSJNOS4yNyAxNS4yOWw3Ljk3OC01Ljg5N2MuMzkxLS4yOS45NS0uMTc3IDEuMTM3LjI3Mi45OCAyLjM2OS41NDIgNS4yMTUtMS40MSA3LjE2OS0xLjk1MSAxLjk1NC00LjY2NyAyLjM4Mi03LjE0OSAxLjQwNmwtMi43MTEgMS4yNTdjMy44ODkgMi42NjEgOC42MTEgMi4wMDMgMTEuNTYyLS45NTMgMi4zNDEtMi4zNDQgMy4wNjYtNS41MzkgMi4zODgtOC40MmwuMDA2LjAwN2MtLjk4My00LjIzMi4yNDItNS45MjQgMi43NS05LjM4My4wNi0uMDgyLjEyLS4xNjQuMTc5LS4yNDhsLTMuMzAxIDMuMzA1di0uMDFMOS4yNjcgMTUuMjkyTTcuNjIzIDE2LjcyM2MtMi43OTItMi42Ny0yLjMxLTYuODAxLjA3MS05LjE4NCAxLjc2MS0xLjc2MyA0LjY0Ny0yLjQ4MyA3LjE2Ni0xLjQyNWwyLjcwNS0xLjI1YTcuODA4IDcuODA4IDAgMDAtMS44MjktMUE4Ljk3NSA4Ljk3NSAwIDAwNS45ODQgNS44M2MtMi41MzMgMi41MzYtMy4zMyA2LjQzNi0xLjk2MiA5Ljc2NCAxLjAyMiAyLjQ4Ny0uNjUzIDQuMjQ2LTIuMzQgNi4wMjItLjU5OS42My0xLjE5OSAxLjI1OS0xLjY4MiAxLjkyNWw3LjYyLTYuODE1Ii8+PC9zdmc+',
@@ -108,25 +199,15 @@ function flap(){if(state=='ready')state='play';if(state=='play'){v=-270;beep(360
 function burst(x,y,cols,n,s){for(let i=0;i<n;i++)parts.push({x,y,vx:(Math.random()-.5)*s*2,vy:(Math.random()-.5)*s*2,l:.3+Math.random()*.5,c:cols[i%cols.length],s:1+(Math.random()*3|0)})}
 const say=(s,c)=>pops.push({s,c,y:y-16,l:.8});
 function spawn(){const gap=Math.min(H-66,Math.max(82,112-score*.55)),topMin=22,topMax=Math.max(topMin,H-gap-42),top=topMin+Math.random()*(topMax-topMin),kind=Math.random()*4|0,wins=[];const add=(edge,dir)=>{for(let e=edge,i=0;dir<0?e>0:e<H-12;i++){const h=34+(Math.random()*10|0),w=38+(Math.random()*10|0);wins.push({y:dir<0?e-h:e,h,w,dx:i?(Math.random()*16-8|0):0,k:(kind+i)%4});e+=dir*(h-7)}};add(top,-1);add(top+gap,1);waves.push({x:W+30,top,gap,wins,off:0,ph:Math.random()*7,move:score>7&&Math.random()<.45,coin:(++coinStep%2===1),done:false,near:99})}
+let deathCount=0;
 async function die(){
   if(state==='over')return;
   state='over';over=0;shake=.5;beep(220,.6,'sawtooth',40);burst(PX(),y,[BOTS[sel][1],'#fff','#ff3d6e'],40,140);
-  const personalBest=Number(best)||0;
-  const globalBest=await getGlobalBestScore();
-  const newPersonalRecord=score>personalBest;
-  const newGlobalRecord=globalBest!==null&&score>globalBest;
-  isNew=newPersonalRecord||newGlobalRecord;
-  if(newPersonalRecord){best=score;try{localStorage.setItem('rushBest',best)}catch(e){}}
-  if(!isNew)return;
-  if(playerNickname){submitScore(score)}
-  else{
-    pendingScore=score;
-    const screen=document.getElementById('name-screen');
-    const input=document.getElementById('nickname-input');
-    input.value='';
-    screen.style.display='flex';
-    setTimeout(()=>input.focus(),0);
-  }
+  isNew=false;
+  const runId=++deathCount,finalScore=score;
+  const isStale=()=>state!=='over'||deathCount!==runId;
+  retryPendingScore();
+  try{await handleRecord(finalScore,runId,isStale)}catch(error){console.error('Record handling failed:',error)}
 }
 function update(dt){
   const x=PX(),speed=(148+Math.min(score*2.4,66))*(boost>0?1.55:1);v+=650*dt;y+=v*dt;dist+=speed*dt;next-=speed*dt;
