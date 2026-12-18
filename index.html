@@ -73,24 +73,44 @@ function readPersonalBest() {
 }
 function savePersonalBest(s) { best = s; store.set('rushBest', String(s)); }
 // Global record: Supabase, game_id 'limit-rush'. Returns a number, or null on any error/timeout.
+async function fetchLeaderboardRows() {
+  const rows = await withTimeout(async signal => {
+    const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_kipzapp_leaderboard`, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json','apikey':SUPABASE_KEY},
+      body: JSON.stringify({p_game_id: GAME_ID}),
+      signal
+    });
+    if (!response.ok) throw new Error('Leaderboard fetch failed: HTTP ' + response.status);
+    return response.json();
+  }, GLOBAL_FETCH_TIMEOUT);
+  if (!Array.isArray(rows)) throw new Error('Unexpected leaderboard response');
+  return rows;
+}
+const rowScore = it => Number(it && (it.best_score ?? it.score)) || 0;
 async function getGlobalBestScore() {
   try {
-    const rows = await withTimeout(async signal => {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_kipzapp_leaderboard`, {
-        method: 'POST',
-        headers: {'Content-Type':'application/json','apikey':SUPABASE_KEY},
-        body: JSON.stringify({p_game_id: GAME_ID}),
-        signal
-      });
-      if (!response.ok) throw new Error('Leaderboard fetch failed: HTTP ' + response.status);
-      return response.json();
-    }, GLOBAL_FETCH_TIMEOUT);
-    if (!Array.isArray(rows)) throw new Error('Unexpected leaderboard response');
-    return rows.reduce((m, it) => Math.max(m, Number(it && (it.best_score ?? it.score)) || 0), 0);
+    const rows = await fetchLeaderboardRows();
+    return rows.reduce((m, it) => Math.max(m, rowScore(it)), 0);
   } catch (error) {
     console.error('Global record check failed:', error);
     return null;
   }
+}
+// In-game leaderboard data (top 10).
+const board = {rows: null, loading: false, error: false};
+async function loadBoard() {
+  board.loading = true; board.error = false;
+  try {
+    const rows = await fetchLeaderboardRows();
+    board.rows = rows.map(it => {
+      const name = String(it.nickname ?? it.player_name ?? it.name ?? it.display_name ?? 'PLAYER');
+      return {name, score: rowScore(it), me: (it.player_id != null && it.player_id === playerId) || (!!playerNickname && name === playerNickname)};
+    }).filter(r => r.score > 0).sort((a, b) => b.score - a.score).slice(0, 10);
+  } catch (error) {
+    console.error('Leaderboard load failed:', error);
+    board.error = true;
+  } finally { board.loading = false; }
 }
 // Score submission: each run id is sent at most once (while sending or after success).
 const submitState = new Map(); // runId -> 'sending' | 'done' | 'failed'
@@ -214,7 +234,7 @@ async function die(){
   state='over';over=0;shake=.5;beep(220,.6,'sawtooth',40);burst(PX(),y,[BOTS[sel][1],'#fff','#ff3d6e'],40,140);
   isNew=false;
   const runId=++deathCount,finalScore=score;
-  const isStale=()=>state!=='over'||deathCount!==runId;
+  const isStale=()=>(state!=='over'&&state!=='board')||deathCount!==runId;
   retryPendingScore();
   try{await handleRecord(finalScore,runId,isStale)}catch(error){console.error('Record handling failed:',error)}
 }
@@ -231,6 +251,11 @@ function update(dt){
 }
 function win(w,n){const x=w.x+n.dx-n.w/2,u=n.y+w.off,c=['#ff3d6e','#ff8a3d','#c04bff','#ffcc33'][n.k],W2=n.w,h=n.h;R(x+3,u+3,W2,h,'#0005');R(x,u,W2,h,'#07061a');R(x+1,u+1,W2-2,h-2,'#e8eaff');R(x+1,u+h-4,W2-2,3,'#a9afe0');R(x+1,u+1,W2-2,9,c);R(x+1,u+1,W2-2,1,'#fff8');T('LIMIT',x+14,u+3,'#fff',1,false);R(x+W2-9,u+3,6,5,'#07061a');R(x+W2-7,u+4,2,3,'#fff');const i=x+6,j=u+13,k='#1d2466';if(n.k==0){R(i+2,j,6,2,k);R(i+1,j+2,2,4,k);R(i+7,j+2,2,4,k);R(i,j+5,10,8,c);R(i+4,j+7,2,4,k)}if(n.k==1){const s=(t*4|0)%3;R(i,j,10,2,k);R(i,j+11,10,2,k);R(i+1,j+2,8,2,c);R(i+3,j+4,4,2,c);R(i+4,j+6,2,2+s,c);R(i+2+s,j+9,6-s,2,c)}if(n.k==2){R(i,j+2,13,9,k);R(i+13,j+5,2,3,k);R(i+2,j+4,9,5,'#e8eaff');if(t*3%2<1)R(i+2,j+4,2,5,c)}if(n.k==3){for(let r=0;r<6;r++)R(i+6-r,j+r*2,r*2+2,2,c);R(i+6,j+4,2,4,k);R(i+6,j+9,2,2,k)}const bx=x+24,bw=W2-28;R(bx,u+15,bw,2,'#8f96c8');R(bx,u+20,bw-4,2,'#8f96c8');R(bx,u+25,bw,4,k);R(bx+1,u+26,bw-2,2,c)}
 function sky(){['#0b0926','#141044','#231a63','#3d2378','#6a2b84','#a03a7e'].forEach((c,i)=>R(0,i*H/6,W,Math.ceil(H/6),c));for(let i=0;i<38;i++){const x=((i*97-dist*.05)%W+W)%W;R(x,i*53%(H*.6),1,1,(i+t*3|0)%9?'#8f96c8':'#fff')}const mx=W*.75,my=H*.2;for(let r=-18;r<=18;r+=2){const h=Math.sqrt(324-r*r)|0;R(mx-h,my+r,h*2,r>4&&r%6==0?1:2,r<0?'#ffd9a0':'#ff8fa3')}[[.18,'#2a1a5c',26,70],[.4,'#130f38',34,44]].forEach(([sp,c,bw,bh],l)=>{const off=dist*sp,first=Math.floor(off/bw);for(let i=first;i<first+W/bw+2;i++){const h=bh+((i*i*37+l*11)%50+50)%50,x=i*bw-off;R(x,H-h,bw-3,h,c);R(x+4,H-h-4,6,4,c);for(let a=4;a<bw-7;a+=6)for(let b=6;b<h-10;b+=8)if((i*7+a*3+b)%11<3)R(x+a,H-h+b,2,3,l?'#ffcc66':'#7a62c9')}});R(0,H-9,W,9,'#07061a');R(0,H-9,W,1,'#ff3d9a');for(let x=-(dist%16);x<W;x+=16)R(x,H-6,8,2,'#3fa9ff')}
+let boardBack='menu';
+function openBoard(){if(state!=='board')boardBack=state;state='board';loadBoard();beep(500,.05)}
+function closeBoard(){state=boardBack;beep(400,.05)}
+const TL=(s,x,y,c)=>{s=String(s);T(s,x+(s.length*4-1)/2,y,c)};
+const TR=(s,x,y,c)=>{s=String(s);T(s,x-(s.length*4-1)/2,y,c)};
 function button(label,cx,y,w,c,fn){R(cx-w/2,y+3,w,18,'#07061a');R(cx-w/2,y,w,18,c);R(cx-w/2,y,w,2,'#fff8');T(label,cx,y+6,'#fff',2);btns.push([cx-w/2,y,w,21,fn])}
 function bot(i,x,y,k=1,a=0){const [name,accent,dark]=BOTS[i],img=SPR[i],size=24*k;g.save();g.translate(Math.round(x),Math.round(y));g.rotate(a);if(img&&img.complete&&img.naturalWidth){if(i===5)g.scale(-1,1);g.drawImage(img,-size*.48,-size*.48,size*.96,size*.96)}else{g.fillStyle=accent;g.font=`bold ${Math.max(7,10*k)}px Arial`;g.textAlign='center';g.textBaseline='middle';g.fillText(['AI','G','C','P','X','D'][i],0,1)}g.restore()}
 function draw(){
@@ -240,11 +265,17 @@ function draw(){
   for(const p of parts)R(p.x,p.y,p.s,p.s,p.c);
   if(state=='ready'||state=='play'){if(boost<0?t*10%2<1:true)bot(sel,x,y,boost>0?1.5:1,Math.max(-.3,Math.min(.6,v/400)));T(score,cx,10,'#fff',4);for(let i=0;i<5;i++){R(cx-34+i*14,34,12,6,'#07061a');R(cx-33+i*14,35,10,4,boost>0?(i<boost?'#ffd93d':'#333066'):i<tok?'#ffd93d':'#333066')}for(const p of pops)T(p.s,Math.max(40,x+10),p.y,p.c);if(state=='ready')T('TAP TO JUMP',cx,H/2+36,'#fff',2)}
   if(state=='over'&&over>.5){const w=Math.min(170,W-10),u=Math.max(6,H/2-80),left=Math.max(0,18000-(over|0));R(cx-w/2-2,u-2,w+4,164,'#07061a');R(cx-w/2,u,w,160,'#211c55');R(cx-w/2,u,w,16,'#ff3d6e');T('USAGE LIMIT',cx,u+6,'#fff');T('YOU HIT YOUR LIMIT!',cx,u+24,'#fff',1);T('RESETS IN '+(left/3600|0)+':'+String(left/60%60|0).padStart(2,'0')+':'+String(left%60).padStart(2,'0'),cx,u+36,'#8f96c8');T(score,cx,u+50,'#ffd93d',5);T(isNew?'NEW BEST!':(best-score+1)+' MORE TO BEAT '+best,cx,u+82,isNew&&t*4%2<1?'#7df9ff':'#fff');button('RETRY NOW',cx,u+98,110,'#ff3d6e',play);button('BOTS',cx,u+128,110,'#4b3df0',()=>state='menu')}
-  T(mute?'MUTE':'SOUND',W-14,4,'#8f96c8');btns.push([W-30,0,30,16,()=>mute=!mute]);g.restore()
+  if(state=='board'){const w=Math.min(170,W-10),u=Math.max(6,H/2-80),L=cx-w/2+6,Rt=cx+w/2-6;R(cx-w/2-2,u-2,w+4,164,'#07061a');R(cx-w/2,u,w,160,'#211c55');R(cx-w/2,u,w,16,'#ff3d6e');T('TOP PLAYERS',cx,u+6,'#fff');
+    if(board.rows&&board.rows.length){board.rows.forEach((r,i)=>{const ry=u+22+i*11,c=r.me?'#ffd93d':'#fff',nm=r.name.toUpperCase().slice(0,12);TL(i+1,L,ry,'#8f96c8');TL(nm,L+16,ry,c);TR(r.score,Rt,ry,c)})}
+    else if(board.loading)T('LOADING',cx,u+70,'#8f96c8');
+    else if(board.error)T('CANNOT LOAD SCORES',cx,u+70,'#ff3d6e');
+    else T('NO SCORES YET',cx,u+70,'#8f96c8');
+    button('BACK',cx,u+134,110,'#4b3df0',closeBoard)}
+  T(mute?'MUTE':'SOUND',W-14,4,'#8f96c8');btns.push([W-30,0,30,16,()=>mute=!mute]);if(state=='menu'||state=='over'){T('TOP',14,4,'#8f96c8');btns.push([0,0,30,16,openBoard])}g.restore()
 }
 function loop(now){const dt=Math.min(Math.max((now-(loop.l||now))/1000,0),.05);loop.l=now;t+=dt;shake-=dt;if(state=='play')update(dt);else if(state=='ready'){y=H/2+Math.sin(t*4)*4;dist+=40*dt}else if(state=='menu')dist+=25*dt;else over+=dt;for(const p of parts){p.x+=p.vx*dt;p.y+=p.vy*dt;p.l-=dt}parts=parts.filter(p=>p.l>0);for(const p of pops){p.y-=18*dt;p.l-=dt}pops=pops.filter(p=>p.l>0);draw();requestAnimationFrame(loop)}
 cv.addEventListener('pointerdown',e=>{if(document.getElementById('name-screen').style.display==='flex')return;e.preventDefault();const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)*W/r.width,yy=(e.clientY-r.top)*H/r.height;const b=btns.find(([a,c,w,h])=>x>=a&&x<a+w&&yy>=c&&yy<c+h);if(b)b[4]();else flap()});
-addEventListener('keydown',e=>{if(document.getElementById('name-screen').style.display==='flex'){if(e.code==='Escape'){e.preventDefault()}return}const k=e.code;if(k==='Space'){e.preventDefault();if(e.repeat)return}else if(e.repeat)return;if(k==='KeyM'){mute=!mute;return}if(state==='menu'){const d={ArrowLeft:5,ArrowRight:1,ArrowUp:3,ArrowDown:3}[k];if(d!==undefined)sel=(sel+d)%6;if(k==='Space'||k==='Enter')play()}else if(state==='over'){if(over>.5&&(k==='Space'||k==='Enter'))play();if(k==='Escape')state='menu'}else if(k==='Space'||k==='ArrowUp'){flap()}if(k.startsWith('Arrow'))e.preventDefault()});
+addEventListener('keydown',e=>{if(document.getElementById('name-screen').style.display==='flex'){if(e.code==='Escape'){e.preventDefault()}return}const k=e.code;if(k==='Space'){e.preventDefault();if(e.repeat)return}else if(e.repeat)return;if(k==='KeyM'){mute=!mute;return}if(state==='menu'){const d={ArrowLeft:5,ArrowRight:1,ArrowUp:3,ArrowDown:3}[k];if(d!==undefined)sel=(sel+d)%6;if(k==='Space'||k==='Enter')play()}else if(state==='board'){if(k==='Escape'||k==='Space'||k==='Enter')closeBoard()}else if(state==='over'){if(over>.5&&(k==='Space'||k==='Enter'))play();if(k==='Escape')state='menu'}else if(k==='Space'||k==='ArrowUp'){flap()}if(k.startsWith('Arrow'))e.preventDefault()});
 resize();reset();requestAnimationFrame(loop);
 </script>
 </body>
