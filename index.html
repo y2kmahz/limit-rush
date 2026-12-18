@@ -8,13 +8,17 @@
 <style>
 :root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);color-scheme:dark}
 html,body{margin:0;height:100%;overflow:hidden;background:#07061a}
+@supports(height:100dvh){html,body{height:100dvh}canvas{width:min(100%,177dvh)!important}}
+html,body{overscroll-behavior:none;-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%}
 canvas{display:block;margin:auto;height:100%;width:min(100%,177vh);image-rendering:auto;touch-action:none;user-select:none}
 #name-screen{position:fixed;inset:0;z-index:20;display:none;align-items:center;justify-content:center;background:rgba(7,6,26,.94);padding:20px;box-sizing:border-box}
-#name-box{width:min(320px,100%);padding:24px;background:#211c55;border:2px solid #ff3d6e;text-align:center;font-family:monospace;box-sizing:border-box}
+#name-screen{overflow-y:auto;-webkit-overflow-scrolling:touch}
+#name-box{margin:auto;width:min(320px,100%);padding:24px;background:#211c55;border:2px solid #ff3d6e;text-align:center;font-family:monospace;box-sizing:border-box}
 #name-box h2{color:#ffd93d;font-size:19px;margin:0 0 12px}
 #name-box p{color:#fff;font-size:13px;line-height:1.5}
 #nickname-input{box-sizing:border-box;width:100%;padding:12px;margin:12px 0;background:#07061a;border:2px solid #7df9ff;color:white;font-size:16px;text-align:center}
 #name-submit{width:100%;padding:12px;background:#ff3d6e;color:white;border:0;font-weight:bold;font-size:15px;cursor:pointer}
+@media (max-height:420px){#name-screen{padding:8px}#name-box{padding:12px}#name-box h2{font-size:16px;margin:0 0 4px}#name-box p{font-size:12px;margin:4px 0}#nickname-input{margin:8px 0;padding:8px}#name-submit{padding:9px}}
 </style>
 </head>
 <body>
@@ -136,6 +140,7 @@ async function submitScore(finalScore, runId) {
       if (res.ok) {
         submitState.set(runId, 'done');
         const p = readPending(); if (p && p.score <= finalScore) store.del('rushPendingScore');
+        try { if (typeof onScoreSubmitted === 'function') onScoreSubmitted(runId); } catch (e) { console.error(e); }
         return true;
       }
       console.error('Leaderboard error (attempt ' + attempt + '):', res.status, res.text);
@@ -236,6 +241,8 @@ async function die(){
   const runId=++deathCount,finalScore=score;
   const isStale=()=>(state!=='over'&&state!=='board')||deathCount!==runId;
   retryPendingScore();
+  // Everyone sees the top players after a short pause (unless they already restarted or are typing a nickname).
+  sleep(1800).then(()=>{if(runId===deathCount&&state==='over'&&document.getElementById('name-screen').style.display!=='flex')openBoard()});
   try{await handleRecord(finalScore,runId,isStale)}catch(error){console.error('Record handling failed:',error)}
 }
 function update(dt){
@@ -252,6 +259,8 @@ function update(dt){
 function win(w,n){const x=w.x+n.dx-n.w/2,u=n.y+w.off,c=['#ff3d6e','#ff8a3d','#c04bff','#ffcc33'][n.k],W2=n.w,h=n.h;R(x+3,u+3,W2,h,'#0005');R(x,u,W2,h,'#07061a');R(x+1,u+1,W2-2,h-2,'#e8eaff');R(x+1,u+h-4,W2-2,3,'#a9afe0');R(x+1,u+1,W2-2,9,c);R(x+1,u+1,W2-2,1,'#fff8');T('LIMIT',x+14,u+3,'#fff',1,false);R(x+W2-9,u+3,6,5,'#07061a');R(x+W2-7,u+4,2,3,'#fff');const i=x+6,j=u+13,k='#1d2466';if(n.k==0){R(i+2,j,6,2,k);R(i+1,j+2,2,4,k);R(i+7,j+2,2,4,k);R(i,j+5,10,8,c);R(i+4,j+7,2,4,k)}if(n.k==1){const s=(t*4|0)%3;R(i,j,10,2,k);R(i,j+11,10,2,k);R(i+1,j+2,8,2,c);R(i+3,j+4,4,2,c);R(i+4,j+6,2,2+s,c);R(i+2+s,j+9,6-s,2,c)}if(n.k==2){R(i,j+2,13,9,k);R(i+13,j+5,2,3,k);R(i+2,j+4,9,5,'#e8eaff');if(t*3%2<1)R(i+2,j+4,2,5,c)}if(n.k==3){for(let r=0;r<6;r++)R(i+6-r,j+r*2,r*2+2,2,c);R(i+6,j+4,2,4,k);R(i+6,j+9,2,2,k)}const bx=x+24,bw=W2-28;R(bx,u+15,bw,2,'#8f96c8');R(bx,u+20,bw-4,2,'#8f96c8');R(bx,u+25,bw,4,k);R(bx+1,u+26,bw-2,2,c)}
 function sky(){['#0b0926','#141044','#231a63','#3d2378','#6a2b84','#a03a7e'].forEach((c,i)=>R(0,i*H/6,W,Math.ceil(H/6),c));for(let i=0;i<38;i++){const x=((i*97-dist*.05)%W+W)%W;R(x,i*53%(H*.6),1,1,(i+t*3|0)%9?'#8f96c8':'#fff')}const mx=W*.75,my=H*.2;for(let r=-18;r<=18;r+=2){const h=Math.sqrt(324-r*r)|0;R(mx-h,my+r,h*2,r>4&&r%6==0?1:2,r<0?'#ffd9a0':'#ff8fa3')}[[.18,'#2a1a5c',26,70],[.4,'#130f38',34,44]].forEach(([sp,c,bw,bh],l)=>{const off=dist*sp,first=Math.floor(off/bw);for(let i=first;i<first+W/bw+2;i++){const h=bh+((i*i*37+l*11)%50+50)%50,x=i*bw-off;R(x,H-h,bw-3,h,c);R(x+4,H-h-4,6,4,c);for(let a=4;a<bw-7;a+=6)for(let b=6;b<h-10;b+=8)if((i*7+a*3+b)%11<3)R(x+a,H-h+b,2,3,l?'#ffcc66':'#7a62c9')}});R(0,H-9,W,9,'#07061a');R(0,H-9,W,1,'#ff3d9a');for(let x=-(dist%16);x<W;x+=16)R(x,H-6,8,2,'#3fa9ff')}
 let boardBack='menu';
+// After a record is saved to the server, show the leaderboard with the player's new score (only if they are still on the game-over screen).
+function onScoreSubmitted(runId){if(runId===deathCount&&state==='over')openBoard();else if(state==='board')loadBoard()}
 function openBoard(){if(state!=='board')boardBack=state;state='board';loadBoard();beep(500,.05)}
 function closeBoard(){state=boardBack;beep(400,.05)}
 const TL=(s,x,y,c)=>{s=String(s);T(s,x+(s.length*4-1)/2,y,c)};
@@ -271,11 +280,12 @@ function draw(){
     else if(board.error)T('CANNOT LOAD SCORES',cx,u+70,'#ff3d6e');
     else T('NO SCORES YET',cx,u+70,'#8f96c8');
     button('BACK',cx,u+134,110,'#4b3df0',closeBoard)}
-  T(mute?'MUTE':'SOUND',W-14,4,'#8f96c8');btns.push([W-30,0,30,16,()=>mute=!mute]);if(state=='menu'||state=='over'){T('TOP',14,4,'#8f96c8');btns.push([0,0,30,16,openBoard])}g.restore()
+  T(mute?'MUTE':'SOUND',W-14,4,'#8f96c8');btns.push([W-30,0,30,16,()=>mute=!mute]);if(state=='menu'||state=='over')button('SCORES',36,H-26,64,'#4b3df0',openBoard);g.restore()
 }
 function loop(now){const dt=Math.min(Math.max((now-(loop.l||now))/1000,0),.05);loop.l=now;t+=dt;shake-=dt;if(state=='play')update(dt);else if(state=='ready'){y=H/2+Math.sin(t*4)*4;dist+=40*dt}else if(state=='menu')dist+=25*dt;else over+=dt;for(const p of parts){p.x+=p.vx*dt;p.y+=p.vy*dt;p.l-=dt}parts=parts.filter(p=>p.l>0);for(const p of pops){p.y-=18*dt;p.l-=dt}pops=pops.filter(p=>p.l>0);draw();requestAnimationFrame(loop)}
 cv.addEventListener('pointerdown',e=>{if(document.getElementById('name-screen').style.display==='flex')return;e.preventDefault();const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)*W/r.width,yy=(e.clientY-r.top)*H/r.height;const b=btns.find(([a,c,w,h])=>x>=a&&x<a+w&&yy>=c&&yy<c+h);if(b)b[4]();else flap()});
 addEventListener('keydown',e=>{if(document.getElementById('name-screen').style.display==='flex'){if(e.code==='Escape'){e.preventDefault()}return}const k=e.code;if(k==='Space'){e.preventDefault();if(e.repeat)return}else if(e.repeat)return;if(k==='KeyM'){mute=!mute;return}if(state==='menu'){const d={ArrowLeft:5,ArrowRight:1,ArrowUp:3,ArrowDown:3}[k];if(d!==undefined)sel=(sel+d)%6;if(k==='Space'||k==='Enter')play()}else if(state==='board'){if(k==='Escape'||k==='Space'||k==='Enter')closeBoard()}else if(state==='over'){if(over>.5&&(k==='Space'||k==='Enter'))play();if(k==='Escape')state='menu'}else if(k==='Space'||k==='ArrowUp'){flap()}if(k.startsWith('Arrow'))e.preventDefault()});
+addEventListener('orientationchange',()=>setTimeout(()=>dispatchEvent(new Event('resize')),250));
 resize();reset();requestAnimationFrame(loop);
 </script>
 </body>
